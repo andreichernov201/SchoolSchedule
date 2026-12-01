@@ -1,6 +1,6 @@
 // Variables used by Scriptable.
 // icon-color: teal; icon-glyph: graduation-cap;
-// SchoolSchedule 4.2 · iPhone · средний виджет
+// SchoolSchedule 4.3 · iPhone · средний виджет
 const BELLS = Array.from({length:7},(_,i)=>[String(9+i).padStart(2,'0')+':00',String(9+i).padStart(2,'0')+':45']);
 
 const DEFAULT_WEEK = Object.fromEntries([1,2,3,4,5].map(d=>[d,Array(7).fill(null)]));
@@ -667,7 +667,7 @@ async function settings(s,d) {
   if (n===3) await makeWidget(new Date(),s).presentMedium();
   if (n===4) {
     const now=new Date(), st=getState(now,s);
-    await notify('SchoolSchedule 4.2','Источник: '+storageSource+'\nНастройки: '+(validSettings(s)?'проверены':'ошибка')+
+    await notify('SchoolSchedule '+APP_VERSION,'Источник: '+storageSource+'\nНастройки: '+(validSettings(s)?'проверены':'ошибка')+
       '\nБлижайшее запрошенное обновление: '+fullDay(nextRefresh(now,st,s))+' в '+clock(nextRefresh(now,st,s))+
       '\nФактическое время определяет iOS.'+(storageWarning?'\n'+storageWarning:''));
   }
@@ -761,7 +761,7 @@ async function app(s,initial) {
 }
 // Адрес канала задаёт издатель. Расписание и настройки не отправляются.
 const UPDATE_RELEASES = 'https://github.com/andreichernov201/SchoolSchedule/releases';
-const APP_VERSION = '4.2';
+const APP_VERSION = '4.3';
 function updateKey() { return 'SchoolSchedule.updates.'+Script.name(); }
 function updateConfig() {
   const k=updateKey();
@@ -794,10 +794,13 @@ function scriptLocation() {
 function codeVersion(code) {
   return /^\/\/ SchoolSchedule (\d+\.\d+(?:\.\d+)?) · iPhone/m.exec(code)?.[1];
 }
-async function checkUpdate(s,force=false) {
-  const cfg=updateConfig(), now=Date.now();
-  if (cfg.enabled===false || (!force && now>=cfg.lastCheck && now-cfg.lastCheck<86400000)) return;
-  storeUpdate({...cfg,lastCheck:now});
+let pendingCheck;
+function checkUpdate(s) {
+  if (!pendingCheck) pendingCheck=checkRelease(s).finally(()=>{pendingCheck=null;});
+  return pendingCheck;
+}
+async function checkRelease(s) {
+  if (updateConfig().enabled===false) return;
   let status;
   try {
     const version=(await releaseText(UPDATE_RELEASES+'/latest/download/version.txt')).trim();
@@ -826,7 +829,7 @@ async function checkUpdate(s,force=false) {
     }
   } catch (_) { status='Обновление отложено. Расписание доступно.'; }
   const latest=updateConfig();
-  if (latest.enabled!==false && latest.lastCheck===now) storeUpdate({...latest,status});
+  if (latest.enabled!==false && latest.status!==status) storeUpdate({...latest,status});
   return status;
 }
 async function updateSettings(s) {
@@ -834,8 +837,8 @@ async function updateSettings(s) {
   const options=enabled?['Проверить сейчас','Выключить автообновление']:['Включить автообновление'];
   const n=await choose('Обновления',options,'Версия '+APP_VERSION+(cfg.status?'\n'+cfg.status:''));
   if (n<0) return;
-  if (!enabled || n===1) { storeUpdate({...cfg,enabled:!enabled,lastCheck:0,status:''}); return; }
-  await notify('Обновления',await checkUpdate(s,true) || 'Проверка завершена.');
+  if (!enabled || n===1) { storeUpdate({...cfg,enabled:!enabled,status:''}); return; }
+  await notify('Обновления',await checkUpdate(s) || 'Проверка завершена.');
 }
 if (typeof config !== 'undefined') {
   const settingsData=load();
