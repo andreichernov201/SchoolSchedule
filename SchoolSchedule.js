@@ -1,6 +1,6 @@
 // Variables used by Scriptable.
 // icon-color: teal; icon-glyph: graduation-cap;
-// SchoolSchedule 4.3 · iPhone · средний виджет
+// SchoolSchedule 4.4 · iPhone · средний виджет
 const BELLS = Array.from({length:7},(_,i)=>[String(9+i).padStart(2,'0')+':00',String(9+i).padStart(2,'0')+':45']);
 
 const DEFAULT_WEEK = Object.fromEntries([1,2,3,4,5].map(d=>[d,Array(7).fill(null)]));
@@ -365,6 +365,8 @@ function commit(s,mutate) {
     fm.writeString(tmp,raw);
     if (fm.readString(tmp) !== raw) throw Error('Запись не прошла проверку.');
     if (target.invalid) fm.copy(target.path,target.path+'.damaged-'+UUID.string());
+    // The other, active copy is not touched if the replacement fails.
+    if (fm.fileExists(target.path)) fm.remove(target.path);
     fm.move(tmp,target.path);
   } finally {
     try { if (fm.fileExists(tmp)) fm.remove(tmp); } catch (_) {}
@@ -657,8 +659,70 @@ async function editBells(s) {
   if (!validBells(bells)) { await notify('Проверь звонки','Нужно семь интервалов ЧЧ:ММ – ЧЧ:ММ по порядку, без пересечений.'); return; }
   commit(s,v=>{v.bells=bells;});
 }
+// ClassCore Week snapshot adapter. No credentials or personal schedules are bundled.
+function importedWeek(payload,subgroup='') {
+  const source=payload?.schedule ?? payload;
+  if (!record(source) || !Array.isArray(source.lessons) || !Array.isArray(source.bells))
+    throw Error('Нужен JSON расписания ClassCore: lessons и bells.');
+  if (source.cycle_anchor || source.exceptions?.length || source.lessons.some(l=>l.cycle && l.cycle!=='all'))
+    throw Error('Недели А/Б и исключения пока не поддерживаются этим импортом.');
+  const time = t => {
+    if (typeof t!=='string' || !/^([01]\d|2[0-3]):[0-5]\d(?::00)?$/.test(t))
+      throw Error('Некорректное время звонка.');
+    return t.slice(0,5);
+  };
+  const week=clone(DEFAULT_WEEK), bells=Array(7).fill(null);
+  for (const b of source.bells) {
+    if (!Number.isInteger(b.period) || b.period<1 || b.period>7 || bells[b.period-1])
+      throw Error('Некорректный или повторный номер звонка.');
+    bells[b.period-1]=[time(b.start),time(b.end)];
+  }
+  if (!validBells(bells)) throw Error('Нужны семь непересекающихся звонков.');
+  const groups=[...new Set(source.lessons.map(l=>l.subgroup).filter(Boolean))];
+  if (groups.length && !groups.includes(subgroup)) throw Error('Выбери свою подгруппу.');
+  for (const l of source.lessons) {
+    if (l.subgroup && l.subgroup!==subgroup) continue;
+    if (!Number.isInteger(l.weekday) || l.weekday<1 || l.weekday>7 ||
+        !Number.isInteger(l.period) || l.period<1 || l.period>7)
+      throw Error('День или номер урока вне диапазона.');
+    if (l.start!=null || l.end!=null) {
+      if (time(l.start)!==bells[l.period-1][0] || time(l.end)!==bells[l.period-1][1])
+        throw Error('Индивидуальное время урока пока не поддерживается.');
+    }
+    const d=l.weekday%7, i=l.period-1;
+    if (!own(week,d)) week[d]=Array(7).fill(null);
+    const item=[l.subject,l.room ?? ''];
+    if (!validItem(item) || week[d][i]) throw Error('Некорректный или повторный урок.');
+    week[d][i]=item;
+  }
+  if (!Object.values(week).some(day=>day.some(Boolean))) throw Error('В расписании нет уроков.');
+  return {week,bells};
+}
+async function importSchedule(s) {
+  const raw=Pasteboard.pasteString();
+  if (!raw || raw.length>200000) throw Error('Скопируй JSON расписания в буфер обмена.');
+  const payload=JSON.parse(raw), source=payload?.schedule ?? payload;
+  if (!Array.isArray(source?.lessons)) throw Error('Не найден список уроков.');
+  const groups=[...new Set(source.lessons.map(l=>l.subgroup).filter(Boolean))];
+  let group='';
+  if (groups.length) {
+    const choice=await choose('Подгруппа',groups);
+    if (choice<0) return;
+    group=groups[choice];
+  }
+  const data=importedWeek(payload,group);
+  const total=Object.values(data.week).reduce((n,day)=>n+day.filter(Boolean).length,0);
+  if (await choose('Импорт расписания',['Применить'],count(total)+' · заменятся базовая неделя и звонки. Разовые изменения сохранятся.')!==0) return;
+  commit(s,v=>{
+    v.week=data.week; v.bells=data.bells;
+    const pair=[v.week[3][1],v.week[3][4]];
+    v.groupRooms=['Английский','Информатика'].map(name=>pair.find(x=>x?.[0]===name)?.[1] ?? '');
+    v.englishGroup=regularOrder(v);
+  });
+}
 async function settings(s,d) {
-  const n = await choose('Настройки',['Звонки','Каникулы и выходные','Таймер · '+(s.timer?'включён':'выключен'),'Предпросмотр','Диагностика','Сбросить расписание','Моя группа английского','Обновления'],storageWarning);
+  const n = await choose('Настройки',['Звонки','Каникулы и выходные','Таймер · '+(s.timer?'включён':'выключен'),'Предпросмотр','Диагностика','Сбросить расписание','Моя группа английского','Обновления','Импорт JSON из буфера'],storageWarning);
+  if (n===8) await importSchedule(s);
   if (n===7) await updateSettings(s);
   if (n===6) await editGroup(s);
   if (n===0) await editBells(s);
@@ -712,7 +776,7 @@ function dayRows(d,s,editing) {
   const rows=[[fullDay(d),key(new Date())===k?'Сегодня':'']];
   if (storageWarning) rows.push(['Проверить настройки',storageWarning,'settings']);
   if (closed) rows.push(['Нет занятий · каникулы',closed.join(' — '),'holidays']);
-  if (d.getDay()===3 && !closed) {
+  if (d.getDay()===3 && !closed && s.englishGroup) {
     rows.push(['Моя группа английского',orderNames[s.englishGroup] || 'Выбрать группу','order']);
   }
   if (!closed) {
@@ -761,7 +825,7 @@ async function app(s,initial) {
 }
 // Адрес канала задаёт издатель. Расписание и настройки не отправляются.
 const UPDATE_RELEASES = 'https://github.com/andreichernov201/SchoolSchedule/releases';
-const APP_VERSION = '4.3';
+const APP_VERSION = '4.4';
 function updateKey() { return 'SchoolSchedule.updates.'+Script.name(); }
 function updateConfig() {
   const k=updateKey();
@@ -845,7 +909,11 @@ if (typeof config !== 'undefined') {
   if (config.runsInWidget) Script.setWidget(makeWidget(new Date(),settingsData,config.widgetFamily));
   const pendingUpdate=checkUpdate(settingsData).catch(()=>{});
   if (config.runsInApp) {
-    if (storageSource==='Исходный шаблон' && !storageWarning) await editGroup(settingsData);
+    if (!Object.values(settingsData.week).some(day=>day.some(Boolean)) && !storageWarning) {
+      try {
+        if (await choose('Расписание пустое',['Импортировать JSON из буфера'],'Скопируй личное расписание или снимок ClassCore.')===0) await importSchedule(settingsData);
+      } catch(e) { await notify('Не удалось импортировать',String(e)); }
+    }
     await app(settingsData,parseDate(args.queryParameters?.day) || new Date());
   }
   await pendingUpdate;
